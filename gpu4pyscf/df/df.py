@@ -15,6 +15,7 @@
 
 import ctypes
 import contextlib
+import operator
 import cupy
 from gpu4pyscf.lib.cusolver import eigh_std
 import numpy as np
@@ -48,9 +49,11 @@ class DF(lib.StreamObject):
     # When gpu memory is sufficient, cderi is cached in GPU memory. Otherwise,
     # transfer to the host memory
     use_gpu_memory = None
+    # Experimental: rows per GPU to retain when automatic placement spills to host.
+    gpu_resident_rows = 0
 
     _keys = {'intopt', 'j_engine', 'nao', 'naux', 'cd_low', 'mol', 'auxmol',
-             'use_gpu_memory'}
+             'use_gpu_memory', 'gpu_resident_rows'}
 
     # These attributes are not available in PySCF. When accessing them from an
     # object created by to_gpu(), they may not be available.
@@ -113,7 +116,7 @@ class DF(lib.StreamObject):
             self._rsh_parameters = (omega, lr_factor, sr_factor)
             self._cderi, self._cderi_idx = _cholesky_eri(
                 intopt, omega=omega, lr_factor=lr_factor, sr_factor=sr_factor,
-                use_gpu_memory=self.use_gpu_memory)
+                use_gpu_memory=self.use_gpu_memory, gpu_resident_rows=self.gpu_resident_rows)
             log.timer_debug1('cholesky_eri', *t0)
         return self
 
@@ -192,7 +195,11 @@ class DF(lib.StreamObject):
         if nao is None: nao = self.nao
         device_id = cp.cuda.Device().id
         cderi_sparse = self._cderi[device_id]
-        naux_slice = cderi_sparse.shape[0]
+        if isinstance(cderi_sparse, tuple):
+            resident, host = cderi_sparse
+            naux_slice = max(resident.shape[0], host.shape[0])
+        else:
+            naux_slice = cderi_sparse.shape[0]
         if naux_slice == 0:
             # On multiple GPUs, cderi_sparse might be a zero-sized array.
             # return a non-zero blksize to avoid potential issues in workspace
@@ -227,10 +234,15 @@ class DF(lib.StreamObject):
 
         device_id = cp.cuda.Device().id
         cderi_sparse = self._cderi[device_id]
-        nao = self.nao
-        naux_slice = cderi_sparse.shape[0]
         if blksize is None:
             blksize = self.get_blksize()
+        segments = cderi_sparse if isinstance(cderi_sparse, tuple) else (cderi_sparse,)
+        for segment in segments:
+            yield from self._loop_segment(segment, blksize, unpack)
+
+    def _loop_segment(self, cderi_sparse, blksize, unpack):
+        nao = self.nao
+        naux_slice = cderi_sparse.shape[0]
         blksize = min(blksize, naux_slice)
         if blksize == 0:
             # On multiple GPUs, cderi_sparse might be a zero-sized array
@@ -583,7 +595,10 @@ def _cderi_task(intopt, cd_low, task_list, _cderi, aux_blksize,
     return
 
 def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
-                  use_gpu_memory=None):
+                  use_gpu_memory=None, gpu_resident_rows=0):
+    gpu_resident_rows = operator.index(gpu_resident_rows)
+    if gpu_resident_rows < 0:
+        raise ValueError('gpu_resident_rows must be nonnegative')
     assert isinstance(intopt, int3c2e_bdiv.Int3c2eOpt)
     if intopt._int3c2e_envs is None:
         intopt.build()
@@ -662,7 +677,8 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
     log.debug1('mem_avail=%.3f MB on_gpu=%s, nao_pairs=%d, naux_per_device=%d, batch_size=%d, num_batches=%d',
                mem_avail, on_gpu, cderi_npairs, naux_per_device, batch_size, num_batches)
 
-    if not on_gpu:
+    split = not on_gpu and use_gpu_memory is None and gpu_resident_rows > 0
+    if not on_gpu and not split:
         cderi_cpu = empty_mapped((naux, cderi_npairs))
 
         def proc(batch_iter):
@@ -719,20 +735,44 @@ def _cholesky_eri(intopt, *, omega=None, lr_factor=None, sr_factor=None,
                     reorder_aux=True, clone_context=clone_context,
                     omega=omega, lr_factor=lr_factor, sr_factor=sr_factor)[0]
 
-            out = cp.empty((cderi_npairs, aux1-aux0))
-            work = cp.empty(naux_sorted * batch_size)
-            if needs_recontraction:
+            local_rows = max(0, aux1 - aux0)
+            kept = min(gpu_resident_rows, local_rows) if split else local_rows
+            out = cp.empty((cderi_npairs, kept))
+            if local_rows == 0:
+                return out.T
+            host_rows = local_rows - kept
+            if host_rows:
+                host = empty_mapped((host_rows, cderi_npairs))
+            # Reuse evaluator scratch to stage a transposed batch for the host copy.
+            work = cp.empty(max(naux_sorted * batch_size, host_rows * cderi_batch_size))
+            if needs_recontraction and not host_rows:
                 work1 = cp.empty(naux_per_device * batch_size)
 
             for batch_id in range(num_batches):
                 j3c = _eval_j3c(batch_id, out=work)
                 p0, p1 = cderi_offsets[batch_id:batch_id+2]
-                if needs_recontraction:
+                if host_rows:
+                    block = j3c.dot(c)
+                    if needs_recontraction:
+                        block = recontract(batch_id, block)
+                    out[p0:p1] = block[:, :kept]
+                    width = int(p1 - p0)
+                    stage = work[:host_rows * width].reshape(host_rows, width)
+                    stage[:] = block[:, kept:].T
+                    itemsize = host.itemsize
+                    cp.cuda.runtime.memcpy2DAsync(
+                        host.ctypes.data + int(p0) * itemsize, host.strides[0],
+                        stage.data.ptr, stage.strides[0], width * itemsize, host_rows,
+                        cp.cuda.runtime.memcpyDeviceToHost, cp.cuda.get_current_stream().ptr)
+                elif needs_recontraction:
                     tmp = ndarray((j3c.shape[0], aux1-aux0), buffer=work1)
                     tmp = j3c.dot(c, out=tmp)
                     recontract(batch_id, tmp, out=out[p0:p1])
                 else:
                     j3c.dot(c, out=out[p0:p1])
+            if host_rows:
+                cp.cuda.get_current_stream().synchronize()
+                return out.T, host
             return out.T
 
         cderi = multi_gpu.run(proc, non_blocking=True)
