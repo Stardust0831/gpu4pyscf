@@ -143,6 +143,26 @@ H       4.224    0.640    0.837
             assert isinstance(mf.with_df._cderi[0], np.ndarray)
             assert abs(mf.e_tot - -152.09455538734778) < 1e-8
 
+    def test_split_cderi_jk(self):
+        from gpu4pyscf.df import df
+        dm = np.eye(mol.nao)
+        baseline = DF(mol, 'sto3g')
+        baseline.use_gpu_memory = False
+        refj, refk = baseline.get_jk(dm)
+
+        mixed = DF(mol, 'sto3g')
+        mixed.gpu_resident_rows = 1
+        # Exercise the automatic spill decision on small inputs.
+        with lib.temporary_env(df, get_avail_mem=lambda **kw: 32000):
+            mixed.build()
+        resident, host = mixed._cderi[0]
+        self.assertIsInstance(resident, cp.ndarray)
+        self.assertIsInstance(host, np.ndarray)
+        self.assertEqual(resident.shape[0], 1)
+        vj, vk = mixed.get_jk(dm)
+        np.testing.assert_allclose(vj, refj, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(vk, refk, rtol=0, atol=1e-10)
+
     def test_ghf_get_jk_real(self):
         mol = pyscf.M(
             atom = '''
